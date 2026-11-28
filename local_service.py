@@ -51,7 +51,8 @@ def watch_url(video_id):
 def resolutions(info):
     if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
         raise RequestError(422, "直播结束并生成回放后才能下载。")
-    formats = [f for f in info.get("formats", []) if not f.get("has_drm")]
+    formats = [f for f in info.get("formats", [])
+               if not f.get("has_drm") and f.get("ext") != "mhtml"]
     audio = any(f.get("vcodec") == "none" and f.get("acodec") not in (None, "none")
                 for f in formats)
     sizes = {(f["width"], f["height"]) for f in formats
@@ -110,28 +111,43 @@ class Downloads:
         self.jobs = {}
         self.lock = threading.Lock()
 
-    def start(self, url, width, height):
+    def start(self, url, width, height, choose_folder=False, request_id=None):
         if not all(type(n) is int and 0 < n <= 32768 for n in (width, height)):
             raise RequestError(400, "分辨率无效。")
+        if request_id is not None and (not isinstance(request_id, str) or not re.fullmatch(r"[0-9a-f]{32}", request_id)):
+            raise RequestError(400, "请求编号无效。")
         target = (url, width, height)
         with self.lock:
             cutoff = time.monotonic() - 3600
             self.jobs = {k: v for k, v in self.jobs.items() if v.get("finished", cutoff) >= cutoff}
-            running = {k: v for k, v in self.jobs.items() if v["state"] == "running"}
+            if request_id in self.jobs:
+                return request_id
+            running = {k: v for k, v in self.jobs.items() if "finished" not in v}
             for job_id, job in running.items():
-                if job["target"] == target:
+                if not choose_folder and job["target"] == target:
                     return job_id
             if len(running) >= 2:
                 raise RequestError(429, "已有两个任务正在下载，请稍后再试。")
-            job_id = uuid.uuid4().hex
-            self.jobs[job_id] = {"state": "running", "target": target}
-            threading.Thread(target=self.work, args=(job_id, target), daemon=True).start()
+            job_id = request_id or uuid.uuid4().hex
+            self.jobs[job_id] = {"state": "choosing" if choose_folder else "running",
+                                 "target": None if choose_folder else target}
+            threading.Thread(target=self.work, args=(job_id, target, choose_folder), daemon=True).start()
             return job_id
 
-    def work(self, job_id, target):
+    def work(self, job_id, target, choose_folder):
         try:
-            path = download(*target, self.directory)
-            result = {"state": "done", "path": path}
+            directory = self.directory
+            if choose_folder:
+                picker = Path(__file__).with_name("choose-folder.applescript")
+                selected = run_tool(["osascript", str(picker), str(directory)]).rstrip("\n")
+                directory = Path(selected) if selected else None
+            if directory is None:
+                result = {"state": "cancelled"}
+            else:
+                with self.lock:
+                    self.jobs[job_id]["state"] = "running"
+                path = download(*target, directory)
+                result = {"state": "done", "path": path}
         except (OSError, ValueError, KeyError, RuntimeError, subprocess.SubprocessError) as error:
             result = {"state": "error", "error": str(error)}
         with self.lock:
@@ -197,8 +213,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/formats":
             info = json.loads(run_tool(yt_dlp("-J", "--", url), timeout=90))
             return {"sizes": resolutions(info)}
-        if self.path == "/download":
-            job_id = self.server.downloads.start(url, data.get("width"), data.get("height"))
+        if self.path in ("/download", "/save-as"):
+            choose_folder = self.path == "/save-as"
+            job_id = self.server.downloads.start(url, data.get("width"), data.get("height"),
+                                                 choose_folder=choose_folder,
+                                                 request_id=data.get("requestId") if choose_folder else None)
             return {"job": job_id}
         raise RequestError(404, "地址无效。")
 
@@ -220,7 +239,7 @@ def main():
         directory.mkdir(parents=True, exist_ok=True)
         with ThreadingHTTPServer((HOST, PORT), Handler) as server:
             server.downloads = Downloads(directory)
-            print(f"脚本安装地址：http://{HOST}:{PORT}/{SCRIPT.name}\n保存到：{directory}", flush=True)
+            print(f"脚本安装地址：http://{HOST}:{PORT}/{SCRIPT.name}\n默认目录：{directory}", flush=True)
             server.serve_forever()
     except OSError as error:
         parser.exit(1, f"服务启动失败：{error}\n")
